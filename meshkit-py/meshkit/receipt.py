@@ -1,4 +1,5 @@
 import base64
+import unicodedata
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
@@ -11,6 +12,31 @@ from meshkit.trust import DEFAULT_MAX_AGE_SECONDS, MeshValidationError, require_
 
 SIGNING_VERSION = "meshkit-target-receipt-signing/v1"
 ENVELOPE_KEY = "mesh_receipt"
+
+# Swift `CharacterSet.whitespacesAndNewlines`; differs from `str.strip()` (e.g. U+200B).
+_SWIFT_WHITESPACE_AND_NEWLINES = frozenset(
+    "\t\n\v\f\r \u0085\u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u200b"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+def _require_result_field(field: str, value: str) -> None:
+    if (
+        not value
+        or value[0] in _SWIFT_WHITESPACE_AND_NEWLINES
+        or value[-1] in _SWIFT_WHITESPACE_AND_NEWLINES
+        # Swift `.controlCharacters` is Cc + Cf; `.newlines` adds U+2028/U+2029.
+        or any(ch in "\u2028\u2029" or unicodedata.category(ch) in ("Cc", "Cf") for ch in value)
+    ):
+        raise MeshValidationError("invalid_security_field", f"invalid security field: {field}")
+
+
+def validate_result_fields(result: dict[str, str]) -> None:
+    """Mirror Swift `requireSecurityField` for receipt result keys and values."""
+    for key, value in result.items():
+        _require_result_field("result.key", key)
+        _require_result_field(f"result[{key}]", value)
 
 
 def canonical_result(result: dict[str, str]) -> str:
@@ -80,6 +106,8 @@ class MeshReceipt:
         root = envelope.decode(encoded, ENVELOPE_KEY)
         payload_hash = envelope.require_obj(root, "requestPayloadHash", ENVELOPE_KEY)
         signature = envelope.require_obj(root, "signature", ENVELOPE_KEY)
+        result = envelope.require_str_map(root, "result", ENVELOPE_KEY)
+        validate_result_fields(result)
         return MeshReceipt(
             receipt_id=envelope.require_str(root, "receiptId", ENVELOPE_KEY),
             request_id=envelope.require_str(root, "requestId", ENVELOPE_KEY),
@@ -91,7 +119,7 @@ class MeshReceipt:
                 value=envelope.require_str(payload_hash, "value", "mesh_receipt.requestPayloadHash"),
             ),
             status=envelope.require_str(root, "status", ENVELOPE_KEY),
-            result=envelope.require_str_map(root, "result", ENVELOPE_KEY),
+            result=result,
             nonce=envelope.require_str(root, "nonce", ENVELOPE_KEY),
             timestamp=envelope.require_str(root, "timestamp", ENVELOPE_KEY),
             signature=MeshSignature(
@@ -131,6 +159,7 @@ class MeshReceiptSigner:
         nonce: str,
         timestamp: str,
     ) -> MeshReceipt:
+        validate_result_fields(result)
         unsigned = MeshReceipt(
             receipt_id=receipt_id,
             request_id=request.request_id,
@@ -169,6 +198,7 @@ def verify_receipt(
         ("nonce", receipt.nonce),
     ):
         require_security_field(field, value)
+    validate_result_fields(receipt.result)
     if receipt.target_app_id != trust.target_app_id or receipt.target_bundle_id != trust.target_bundle_id:
         raise MeshValidationError("target_identity_mismatch", "target identity mismatch")
     if receipt.signature.algorithm != trust.receipt_signing_algorithm:
